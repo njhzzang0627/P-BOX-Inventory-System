@@ -1126,6 +1126,14 @@
         .iod-stat.iod-stat-done{ background:#effaf3; border-color:#cdeeda; color:#15803d; }
         .iod-stat.iod-stat-done b{ color:#15803d; }
         .iod-filters{ display:flex; gap:8px; align-items:center; }
+        .iod-stat-dup{ cursor:pointer; background:#fff1f2; border-color:#fecdd3; color:#be123c; font-family:inherit; }
+        .iod-stat-dup b{ color:#be123c; }
+        .iod-stat-dup.on{ background:#be123c; color:#fff; border-color:#be123c; } .iod-stat-dup.on b{ color:#fff; }
+        .iog-dup-badge{ font-size:0.68rem; font-weight:800; color:#be123c; background:#fff1f2; border:1px solid #fecdd3; border-radius:6px; padding:1px 6px; margin-left:2px; }
+        #iog-body tr.iog-dup td{ background:#fff1f2 !important; }
+        #iog-body tr.iog-dup td.iog-code::before{ content:'중복'; display:inline-block; font-size:0.62rem; font-weight:800; color:#fff; background:#e11d48; border-radius:4px; padding:0 4px; margin-right:4px; vertical-align:middle; }
+        #iog-body tr.iog-dup td.iog-code{ white-space:nowrap; }
+        #iog-body tr.iog-dup td.iog-code input{ width:calc(100% - 34px); }
         .iod-filters .io-group-search{ width:260px; min-width:0; }
         @media (max-width: 900px){
           .iod-head{ flex-direction:column; } .iod-head-actions{ width:100%; } .iod-head-actions .iod-btn{ flex:1; }
@@ -2181,6 +2189,7 @@
             </div>
             <div class="iog-tools">
               <button type="button" class="dp-btn-outline" id="iog-add-row">+ 거래처 행 추가</button>
+              <button type="button" class="dp-btn-outline" id="iog-dedupe" style="display:none; color:#be123c; border-color:#fecdd3;">중복 행 정리</button>
               <button type="button" class="dp-btn-outline" id="iog-clear-sel" disabled title="드래그로 선택한 범위의 값을 지웁니다 (Delete 키와 같음)">선택 범위 지우기</button>
               <span class="iog-sel-hint" id="iog-sel-hint">엑셀처럼 마우스로 드래그(또는 Shift+클릭)해서 범위를 선택한 뒤 Delete 키로 한 번에 지울 수 있습니다.</span>
               <span class="iog-summary" id="iog-summary"></span>
@@ -3812,6 +3821,41 @@
   //  · 표에서 찾은 모든 고객 행을 칸 시트로 읽고, 고객번호로 1차 결과와 짝을 맞춥니다.
   //  · 1차와 칸 판독이 다른 칸은 그 행만 크게 잘라 한 번 더 읽어 다수결로 정합니다.
   const normCust = v => String(v == null ? '' : v).toUpperCase().replace(/[^0-9A-Z]/g, '');
+  // 거래처명 비교용: (주)·주식회사·공백·기호를 빼고 비교
+  const normCustName = v => String(v == null ? '' : v).replace(/\(주\)|㈜|주식회사|\(유\)|유한회사/g, '').replace(/[\s\-_.,·()\[\]]/g, '').toUpperCase();
+  function nameSimilar(a, b){
+    const x = normCustName(a), y = normCustName(b);
+    if (!x || !y) return false;
+    if (x === y) return true;
+    if (Math.min(x.length, y.length) >= 3 && (x.includes(y) || y.includes(x))) return true;
+    const bg = t => { const o = new Set(); for (let i = 0; i < t.length - 1; i++) o.add(t.slice(i, i + 2)); return o; };
+    const A = bg(x), B = bg(y); if (!A.size || !B.size) return false;
+    let n = 0; A.forEach(g => { if (B.has(g)) n++; });
+    return (2 * n) / (A.size + B.size) >= 0.7;
+  }
+  // 판독 결과에서 같은 거래처가 두 번 나오면 하나로 합칩니다 (빈 칸은 다른 쪽 값으로 채움)
+  function dedupeOcrRows(rows){
+    const out = [], seen = new Map(); let merged = 0;
+    rows.forEach(r => {
+      const doc = r.docInfo || {};
+      const scope = [doc.ship_date || '', doc.driver_name || '', r.pageIndex == null ? '' : ''].join('|');
+      const keys = [normCust(r.customer_number) ? 'C:' + normCust(r.customer_number) : null, normCustName(r.customer_name) ? 'N:' + normCustName(r.customer_name) : null].filter(Boolean).map(k => scope + '|' + k);
+      const hitKey = keys.find(k => seen.has(k));
+      if (!hitKey){ out.push(r); keys.forEach(k => seen.set(k, r)); return; }
+      const keep = seen.get(hitKey); merged++;
+      ['delivery', 'return'].forEach(sec => QTY_KEYS.forEach(k => {
+        const a = keep[sec] ? keep[sec][k] : null, b = r[sec] ? r[sec][k] : null;
+        if ((a === null || a === undefined) && b !== null && b !== undefined){ keep[sec] = keep[sec] || {}; keep[sec][k] = b; }
+        else if (a !== null && a !== undefined && b !== null && b !== undefined && Number(a) !== Number(b)){
+          keep.uncertain_fields = Array.from(new Set([...(keep.uncertain_fields || []), sec + '.' + k]));
+        }
+      }));
+      if (!keep.customer_number && r.customer_number) keep.customer_number = r.customer_number;
+      if (!keep.customer_name && r.customer_name) keep.customer_name = r.customer_name;
+      keys.forEach(k => seen.set(k, keep));
+    });
+    return { rows: out, merged };
+  }
   async function refineRowsWithGrid(rows, canvas, onProgress){
     const grid = detectTableGrid(canvas);
     if (!grid) return { rows, used: false };
@@ -3855,19 +3899,31 @@
       }
       if (ai >= 0){ usedA.add(ai); pairMap[gi] = ai; }
     });
-    const offs = Object.keys(pairMap).map(gi => pairMap[gi] - Number(gi)).sort((a, b) => a - b);
-    const offset = offs.length ? offs[Math.floor(offs.length / 2)] : 0;
-    const pairs = [];
+    // 1-2단계: 번호로 못 찾은 칸 행 → 거래처명으로 짝짓기
     cand.forEach(gi => {
-      let ai = pairMap[gi] != null ? pairMap[gi] : -1;
-      if (ai < 0){
-        const sv = sheetVals[gi];
-        const tgt = gi + offset;
-        // 번호를 못 읽은 칸 행 → 오프셋 위치의 1차 행이 아직 짝이 없으면 연결 (번호를 읽었는데 못 찾은 행은 새 행으로 추가)
-        if (!normCust(sv.cn) && tgt >= 0 && tgt < rows.length && !usedA.has(tgt)){ ai = tgt; usedA.add(ai); }
-      }
-      pairs.push({ gi, ai, sv: sheetVals[gi] });
+      if (pairMap[gi] != null) return;
+      const nk = normCustName(sheetVals[gi].name);
+      if (!nk) return;
+      let ai = rows.findIndex((r, i)=> !usedA.has(i) && normCustName(r.customer_name) === nk);
+      if (ai < 0) ai = rows.findIndex((r, i)=> !usedA.has(i) && nameSimilar(r.customer_name, sheetVals[gi].name));
+      if (ai >= 0){ usedA.add(ai); pairMap[gi] = ai; }
     });
+    // 2단계: 그래도 남은 칸 행은 "위아래 순서"로 짝짓기.
+    //   이미 짝이 확인된 행(기준점) 사이 구간 안에서, 남은 1차 행과 위에서부터 순서대로 연결합니다.
+    //   (예전에는 1차 판독에 고객번호가 빠져 있으면 칸 행을 전부 '새 행'으로 추가하고 1차 행도 그대로 남겨서
+    //    거래처 3곳이 6곳, 5곳이 10곳으로 두 번씩 들어갔습니다)
+    const anchors = Object.keys(pairMap).map(Number).sort((x, y)=> x - y).map(gi => ({ gi, ai: pairMap[gi] }));
+    let lastA = -1;
+    cand.slice().sort((x, y)=> x - y).forEach(gi => {
+      if (pairMap[gi] != null){ lastA = pairMap[gi]; return; }
+      const nextAnchor = anchors.find(an => an.gi > gi);
+      const upper = nextAnchor ? nextAnchor.ai : rows.length;
+      for (let ai = lastA + 1; ai < upper; ai++){
+        if (usedA.has(ai)) continue;
+        usedA.add(ai); pairMap[gi] = ai; lastA = ai; break;
+      }
+    });
+    const pairs = cand.map(gi => ({ gi, ai: pairMap[gi] != null ? pairMap[gi] : -1, sv: sheetVals[gi] }));
     if (!pairs.length) return { rows, used: false };
     // ---- 3차: 잉크가 있는 칸만 숫자 하나씩 잘라 위치 정보 없이 숫자 모양만 읽기 ----
     let inkCells = {};
@@ -3946,7 +4002,8 @@
     }
     // 칸 판독에서 짝을 못 찾은 1차 행은 확인 필요로 남겨 둡니다.
     rows.forEach((r, i)=>{ if (!usedA.has(i)) out.push({ ...r, confidence: Math.min(r.confidence ?? 0.5, 0.5), uncertain_fields: Array.from(new Set([...(r.uncertain_fields || []), 'customer_number'])) }); });
-    return { rows: out, used: true, grid };
+    const dd = dedupeOcrRows(out);
+    return { rows: dd.rows, used: true, grid, merged: dd.merged };
   }
 
   // ---- OCR 결과 상단 저장 바: 기사님이 많아도 스크롤 없이 바로 저장 ----
@@ -4719,6 +4776,7 @@ ${rowResultSchema()}`;
       if (ref.used){
         state.rows = ref.rows;
       } else {
+        state.rows = dedupeOcrRows(state.rows).rows;
         lb.textContent = '손글씨 숫자를 셀 단위로 확대해서 한 번 더 대조하는 중입니다...';
         for (let i=0;i<state.rows.length && !geminiLimited;i++){
           state.rows[i] = await recheckRowWithZoom(state.rows[i]);
@@ -4790,6 +4848,7 @@ ${rowResultSchema()}`;
         if (ref.used){
           rows = ref.rows.map(r=>({ ...r, pageIndex, docInfo: pageDoc }));
         } else {
+          rows = dedupeOcrRows(rows).rows;
           lb.textContent = pre + '손글씨 숫자를 셀 단위로 재대조하는 중...';
           for (let i=0;i<rows.length && !geminiLimited;i++){
             rows[i] = await recheckRowWithZoom(rows[i], warped, croppedDataUrl);
@@ -4998,6 +5057,39 @@ ${rowResultSchema()}`;
   function hideLoader(){
     document.getElementById('loader').style.display = 'none';
   }
+  // 화면을 막지 않는 짧은 알림
+  function showToast(msg, kind){
+    let el = document.getElementById('pbox-toast');
+    if (!el){
+      el = document.createElement('div'); el.id = 'pbox-toast';
+      el.style.cssText = 'position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:99999;max-width:min(560px,calc(100vw - 32px));padding:12px 18px;border-radius:12px;font-size:0.88rem;font-weight:700;color:#fff;box-shadow:0 10px 30px rgba(0,0,0,.25);white-space:pre-line;transition:opacity .25s;';
+      document.body.appendChild(el);
+    }
+    el.style.background = kind === 'warn' ? '#b45309' : kind === 'error' ? '#b91c1c' : '#15803d';
+    el.textContent = msg; el.style.opacity = '1'; el.style.display = 'block';
+    clearTimeout(el._t); el._t = setTimeout(()=>{ el.style.opacity = '0'; setTimeout(()=>{ el.style.display = 'none'; }, 260); }, kind === 'warn' ? 6000 : 3200);
+  }
+  // 저장 결과를 화면 데이터에 바로 반영 (전체 다시 불러오기를 기다리지 않음)
+  function applyLocalChanges(ch){
+    const byId = new Map(pboxDataList.map(it=> [String(it.id), it]));
+    (ch.updates || []).forEach(u=>{ const it = byId.get(String(u.id)); if (it) Object.keys(u).forEach(k=>{ if (k !== 'action') it[k] = u[k]; }); });
+    (ch.markSent || []).forEach(id=>{ const it = byId.get(String(id)); if (it) it.sent = true; });
+    (ch.markChecked || []).forEach(id=>{ const it = byId.get(String(id)); if (it){ it.checkedAt = ch.at || iogNowStr(); it.checkedBy = ch.user || ''; } });
+    (ch.creates || []).forEach(c=>{ if (!byId.has(String(c.id))){ const o = Object.assign({}, c); if ((ch.markChecked || []).includes(c.id)){ o.checkedAt = ch.at || iogNowStr(); o.checkedBy = ch.user || ''; } pboxDataList.push(o); } });
+    if ((ch.deletes || []).length){ const del = new Set(ch.deletes.map(String)); pboxDataList = pboxDataList.filter(it=> !del.has(String(it.id))); }
+  }
+  let bgRefreshTimer = null;
+  function scheduleBackgroundRefresh(ms){
+    clearTimeout(bgRefreshTimer);
+    bgRefreshTimer = setTimeout(()=>{ window.fetchCloudData({ silent: true }); }, ms || 1500);
+  }
+  // 작업을 동시에 n개씩 실행 (구버전 스크립트 대비용)
+  async function runLimited(tasks, n){
+    const out = []; let i = 0;
+    const worker = async ()=>{ while (i < tasks.length){ const k = i++; out[k] = await tasks[k](); } };
+    await Promise.all(Array.from({ length: Math.min(n, tasks.length) }, worker));
+    return out;
+  }
 
   // 구글 앱스 스크립트와 통신하는 공용 함수.
   // Content-Type을 text/plain으로 보내면 브라우저의 CORS 사전요청(preflight)이 발생하지 않아
@@ -5045,6 +5137,10 @@ ${rowResultSchema()}`;
       alert('저장할 판독 결과가 없습니다.');
       return;
     }
+    if (ocrSaving) return;            // 저장 중 다시 누른 경우 무시 (중복 저장 방지)
+    ocrSaving = true;
+    const saveBtns = [document.getElementById('save-to-cloud-btn'), document.getElementById('save-top-btn')].filter(Boolean);
+    saveBtns.forEach(b=>{ b.disabled = true; b.dataset.label = b.dataset.label || b.textContent; b.textContent = '저장 중...'; });
     showLoader('☁ 클라우드로 ' + state.rows.length + '건 전송 중...');
     const center = (currentUser && currentUser.center) || '-';
     const val = (id)=> { const el = document.getElementById(id); return el ? el.value : ''; };
@@ -5074,12 +5170,49 @@ ${rowResultSchema()}`;
           r_kcp_namul: numVal('row-'+i+'-r-kcpn')
         });
       }
-      const result = await callScript({ action: 'createBatch', items: items });
-      if (result.result !== 'success'){
-        alert('저장 실패: ' + (result.message || '알 수 없는 오류'));
+      // ① 이번 판독 안에서 같은 기사·일자·거래처가 두 번 나오면 하나만 저장
+      const keyOf = it => [it.center, normalizeDateStr(it.date) || it.date, String(it.driver).trim(), (it.custCode && it.custCode !== '-') ? 'C:' + normCust(it.custCode) : 'N:' + normCustName(it.custName)].join('|');
+      const seenK = new Map(); const inBatchDup = [];
+      const uniq = [];
+      items.forEach(it=>{ const k = keyOf(it); if (seenK.has(k)){ inBatchDup.push(it); return; } seenK.set(k, it); uniq.push(it); });
+      if (inBatchDup.length){
+        hideLoader();
+        const ok = confirm('같은 거래처가 판독 결과에 두 번 들어 있습니다: ' + inBatchDup.length + '건\n(' + inBatchDup.slice(0, 5).map(x=> x.custName).join(', ') + (inBatchDup.length > 5 ? ' 외' : '') + ')\n\n[확인] 하나만 저장 (먼저 나온 행 기준)\n[취소] 저장하지 않고 표를 다시 확인');
+        if (!ok) return;
+        showLoader('☁ 클라우드로 ' + uniq.length + '건 전송 중...');
+      }
+      // ② 이미 클라우드에 저장된 같은 기사·일자·거래처가 있으면 (같은 일지를 다시 올린 경우) 확인
+      const existingByKey = new Map();
+      pboxDataList.forEach(it=> existingByKey.set(keyOf({ center: it.center, date: it.date, driver: it.driver, custCode: it.custCode, custName: it.custName }), it));
+      const overlap = uniq.filter(it=> existingByKey.has(keyOf(it)));
+      let toCreate = uniq, toUpdate = [];
+      if (overlap.length){
+        hideLoader();
+        const ow = confirm('이미 저장된 거래처 ' + overlap.length + '건과 겹칩니다. (같은 기록일지를 다시 올린 것 같습니다)\n예: ' + overlap.slice(0, 3).map(x=> x.driver + ' · ' + x.custName).join(', ') + '\n\n[확인] 기존 기록을 이번 판독 값으로 덮어쓰기 (중복 생성 안 함)\n[취소] 겹치는 거래처는 건너뛰고 새 거래처만 저장');
+        const ovSet = new Set(overlap);
+        toCreate = uniq.filter(it=> !ovSet.has(it));
+        if (ow){
+          toUpdate = overlap.map(it=>{ const ex = existingByKey.get(keyOf(it)); const o = Object.assign({}, it, { id: ex.id }); delete o.center; return o; });
+        }
+        showLoader('☁ 클라우드로 전송 중... (새로 ' + toCreate.length + ' · 덮어쓰기 ' + toUpdate.length + ')');
+      }
+      let result;
+      if (toUpdate.length){
+        result = await callScript({ action: 'saveGroup', creates: toCreate, updates: toUpdate, user: center });
+        if (result && result.result !== 'success' && /알 수 없는 요청/.test(result.message || '')){
+          const res = await runLimited([()=> toCreate.length ? callScript({ action: 'createBatch', items: toCreate }) : Promise.resolve({ result: 'success' })].concat(toUpdate.map(u=> ()=> callScript(Object.assign({ action: 'update' }, u)))), 4);
+          result = res.find(x=> !x || x.result !== 'success') || { result: 'success' };
+        }
+      } else if (toCreate.length){
+        result = await callScript({ action: 'createBatch', items: toCreate });
+      } else {
+        result = { result: 'success' };
+      }
+      if (!result || result.result !== 'success'){
+        alert('저장 실패: ' + ((result && result.message) || '알 수 없는 오류'));
         return;
       }
-      alert('클라우드 저장이 완료되었습니다!');
+      alert('클라우드 저장이 완료되었습니다!' + '\n새로 저장 ' + toCreate.length + '건' + (toUpdate.length ? ' · 덮어쓰기 ' + toUpdate.length + '건' : '') + (inBatchDup.length ? ' · 중복 ' + inBatchDup.length + '건 제외' : '') + (overlap.length && !toUpdate.length ? ' · 이미 저장된 ' + overlap.length + '건 건너뜀' : ''));
       await fetchCloudData();
       state.rows = [];
       state.pagesData = [];
@@ -5091,12 +5224,16 @@ ${rowResultSchema()}`;
       alert('클라우드 저장 실패: ' + (e && e.message ? e.message : e));
     } finally {
       hideLoader();
+      ocrSaving = false;
+      saveBtns.forEach(b=>{ b.disabled = false; if (b.dataset.label) b.textContent = b.dataset.label; });
     }
   });
+  var ocrSaving = false;
 
-  window.fetchCloudData = async function(){
+  window.fetchCloudData = async function(opts){
     if (GOOGLE_SCRIPT_URL.includes('여기에')) return;
-    showLoader('🔄 클라우드 데이터 불러오는 중...');
+    const silent = !!(opts && opts.silent);
+    if (!silent) showLoader('🔄 클라우드 데이터 불러오는 중...');
     try {
       const res = await fetch(GOOGLE_SCRIPT_URL);
       let list = await res.json();
@@ -5113,11 +5250,11 @@ ${rowResultSchema()}`;
       if (dashboardOpen && flowBody && flowBody.style.display !== 'none') renderFlowView();
       autoDbScheduleAggregates();
       const ioBody = document.getElementById('dp-body-io');
-      if (ioBody && ioBody.style.display !== 'none') renderIoDeliveryList();
+      if (ioBody && ioBody.style.display !== 'none' && !(silent && iogEditing)) renderIoDeliveryList();
     } catch(e){
       console.error(e);
     } finally {
-      hideLoader();
+      if (!silent) hideLoader();
     }
   };
 
@@ -5784,6 +5921,14 @@ ${rowResultSchema()}`;
   let iogSort = { key: 'date', dir: -1 };
   let iogOnlyUnchecked = false;
 
+  // 같은 기사·일자 안에서 같은 거래처인지 판단하는 키 (고객코드 우선, 없으면 거래처명)
+  function iogCustKey(i){
+    const c = normCust(i.custCode && i.custCode !== '-' ? i.custCode : '');
+    if (c) return 'C:' + c;
+    const n = normCustName(i.custName && i.custName !== '-' ? i.custName : '');
+    return n ? 'N:' + n : '';
+  }
+  let iogOnlyDup = false;
   function iogBuildGroups(){
     const map = {};
     const fc = iofCenter();
@@ -5797,7 +5942,9 @@ ${rowResultSchema()}`;
         const checks = g.items.map(iogCheckOf).filter(Boolean);
         const lastAt = checks.map(c=> c.at).sort().pop() || '';
         const lastBy = (checks.find(c=> c.at === lastAt) || {}).by || '';
-        return Object.assign(g, { sent: g.items.filter(i=> i.sent).length, checked: checks.length, checkedAt: lastAt, checkedBy: lastBy });
+        const seenC = new Set(); let dup = 0;
+        g.items.forEach(i=>{ const k = iogCustKey(i); if (!k) return; if (seenC.has(k)) dup++; else seenC.add(k); });
+        return Object.assign(g, { sent: g.items.filter(i=> i.sent).length, checked: checks.length, checkedAt: lastAt, checkedBy: lastBy, dup });
       })
       .sort((a, b)=> String(b.date).localeCompare(String(a.date)) || String(a.center).localeCompare(String(b.center), 'ko') || String(a.driver).localeCompare(String(b.driver), 'ko'));
   }
@@ -5809,6 +5956,8 @@ ${rowResultSchema()}`;
     let list = q ? iogGroups.filter(g=> [g.center, g.date, g.driver, g.car].concat(g.items.map(i=> i.custName || '')).some(x=> String(x).toLowerCase().includes(q))) : iogGroups;
     const doneCnt = list.filter(g=> g.checked > 0).length;
     if (iogOnlyUnchecked) list = list.filter(g=> !g.checked);
+    const dupGroups = list.filter(g=> g.dup > 0);
+    if (iogOnlyDup) list = dupGroups;
     // 정렬
     const sv = (g, k)=>{
       switch (k){
@@ -5829,7 +5978,10 @@ ${rowResultSchema()}`;
       const totalDrivers = q ? iogGroups.filter(g=> [g.center, g.date, g.driver, g.car].concat(g.items.map(i=> i.custName || '')).some(x=> String(x).toLowerCase().includes(q))).length : iogGroups.length;
       cnt.innerHTML = '<span class="iod-stat">기사 <b>' + list.length + '</b>명</span>' +
         '<span class="iod-stat">거래처 기록 <b>' + list.reduce((a, g)=> a + g.items.length, 0) + '</b>건</span>' +
-        '<span class="iod-stat iod-stat-done">✔ 수정 완료 <b>' + doneCnt + '</b> / ' + totalDrivers + '명</span>';
+        '<span class="iod-stat iod-stat-done">✔ 수정 완료 <b>' + doneCnt + '</b> / ' + totalDrivers + '명</span>' +
+        (dupGroups.length || iogOnlyDup ? '<button type="button" class="iod-stat iod-stat-dup' + (iogOnlyDup ? ' on' : '') + '" id="iod-dup-chip" title="같은 거래처가 두 번 이상 저장된 기사님만 보기">⚠ 중복 거래처 <b>' + dupGroups.reduce((a, g)=> a + g.dup, 0) + '</b>건 · 기사 ' + dupGroups.length + '명' + (iogOnlyDup ? ' (전체 보기)' : '') + '</button>' : '');
+      const dc = document.getElementById('iod-dup-chip');
+      if (dc) dc.onclick = ()=>{ iogOnlyDup = !iogOnlyDup; renderIoDeliveryList(); };
     }
     list = list.slice(0, 200);
     if (!list.length){
@@ -5849,7 +6001,7 @@ ${rowResultSchema()}`;
       return '<tr class="iog-row' + (allChk ? ' iog-row-done' : '') + '" data-iog="' + escapeHtml(g.key) + '" title="눌러서 이 기사님의 거래처별 수량을 기록일지 양식으로 수정">' +
         '<td>' + escapeHtml(g.center) + '</td>' +
         '<td>' + escapeHtml(g.date) + '</td>' +
-        '<td><b>' + escapeHtml(g.driver) + '</b> <span class="iog-cnt">' + g.items.length + '곳</span></td>' +
+        '<td><b>' + escapeHtml(g.driver) + '</b> <span class="iog-cnt">' + g.items.length + '곳</span>' + (g.dup ? ' <span class="iog-dup-badge" title="같은 거래처가 ' + g.dup + '건 중복 저장되어 있습니다. 눌러서 정리하세요.">중복 ' + g.dup + '</span>' : '') + '</td>' +
         '<td>' + escapeHtml(g.car) + '</td>' +
         '<td style="color:#2563eb; font-weight:800;">' + g.d.toLocaleString() + '</td>' +
         '<td style="color:#10b981; font-weight:800;">' + g.r.toLocaleString() + '</td>' +
@@ -5943,8 +6095,46 @@ ${rowResultSchema()}`;
     document.getElementById('iog-cust-list').innerHTML = names.map(n=> '<option value="' + escapeHtml(n) + '">').join('');
     document.getElementById('iog-body').innerHTML = iogEditing.items.map(iogRowHtml).join('');
     iogUpdateTotals();
+    iogMarkDups();
     document.getElementById('iog-overlay').style.display = 'flex';
   }
+  // 수정 화면: 같은 거래처가 두 번 이상 있는 행 표시
+  function iogDupSets(){
+    const trs = Array.from(document.querySelectorAll('#iog-body tr'));
+    const map = new Map();
+    trs.forEach(tr=>{
+      const code = (tr.querySelector('[data-f="custCode"]') || {}).value || '', name = (tr.querySelector('[data-f="custName"]') || {}).value || '';
+      const k = iogCustKey({ custCode: code, custName: name }); if (!k) return;
+      if (!map.has(k)) map.set(k, []); map.get(k).push(tr);
+    });
+    return Array.from(map.values()).filter(a=> a.length > 1);
+  }
+  function iogMarkDups(){
+    document.querySelectorAll('#iog-body tr.iog-dup').forEach(tr=> tr.classList.remove('iog-dup'));
+    const sets = iogDupSets(); let n = 0;
+    sets.forEach(a=> a.slice(1).forEach(tr=>{ tr.classList.add('iog-dup'); n++; }));
+    const b = document.getElementById('iog-dedupe');
+    if (b){ b.style.display = n ? '' : 'none'; b.textContent = '중복 행 정리 (' + n + '건)'; }
+  }
+  document.getElementById('iog-dedupe').addEventListener('click', ()=>{
+    const sets = iogDupSets(); if (!sets.length) return;
+    const qty = tr => IOG_KEYS.map(k=> ['d_' + k, 'r_' + k].map(f=> iogNum((tr.querySelector('[data-f="' + f + '"]') || {}).value)).join(',')).join('|');
+    let same = 0, diff = 0;
+    sets.forEach(a=> a.slice(1).forEach(tr=>{ if (qty(tr) === qty(a[0])) same++; else diff++; }));
+    let removeDiff = false;
+    if (diff){
+      removeDiff = confirm('중복 ' + (same + diff) + '건 중 ' + diff + '건은 수량이 첫 번째 행과 다릅니다.\n\n[확인] 첫 번째 행만 남기고 모두 삭제\n[취소] 수량이 같은 중복만 삭제 (다른 건 빨간 줄로 남겨 직접 확인)');
+    }
+    let removedN = 0;
+    sets.forEach(a=> a.slice(1).forEach(tr=>{
+      if (qty(tr) !== qty(a[0]) && !removeDiff) return;
+      if (tr.dataset.id) iogEditing.removed.push(tr.dataset.id);
+      tr.remove(); removedN++;
+    }));
+    iogUpdateTotals(); iogMarkDups();
+    showToast('중복 ' + removedN + '건을 지웠습니다. [저장]을 눌러야 실제로 반영됩니다.', 'ok');
+  });
+  document.getElementById('iog-body').addEventListener('change', e=>{ if (e.target.matches('[data-f="custCode"],[data-f="custName"]')) iogMarkDups(); });
   function iogClose(){ document.getElementById('iog-overlay').style.display = 'none'; iogEditing = null; if (typeof iogClearSel === 'function') iogClearSel(); }
   function iogReadRows(){
     return Array.from(document.querySelectorAll('#iog-body tr')).map(tr=>{
@@ -5970,7 +6160,7 @@ ${rowResultSchema()}`;
     const name = (tr.querySelector('[data-f="custName"]') || {}).value || '이 거래처';
     if (tr.dataset.id && !confirm(name + ' 행을 삭제할까요? (저장을 눌러야 실제로 삭제됩니다)')) return;
     if (tr.dataset.id) iogEditing.removed.push(tr.dataset.id);
-    tr.remove(); iogUpdateTotals();
+    tr.remove(); iogUpdateTotals(); iogMarkDups();
   });
   document.getElementById('iog-add-row').addEventListener('click', ()=>{
     const tb = document.getElementById('iog-body');
@@ -6075,33 +6265,47 @@ ${rowResultSchema()}`;
     });
     const removed = Array.from(new Set(iogEditing.removed));
     const checkIds = keepIds.filter(id=> !removed.includes(id)).concat(toCreate.map(c=> c.id));
-    showLoader('☁ 저장 중... (수정 ' + toUpdate.length + ' · 추가 ' + toCreate.length + ' · 삭제 ' + removed.length + ' · 수정 이력 ' + checkIds.length + '곳)');
+    const by = currentUser ? (currentUser.center || '') : '';
+    const change = { updates: toUpdate.map(u=>{ const o = Object.assign({}, u); delete o.action; return o; }), creates: toCreate, deletes: removed, markSent: toMark, markChecked: checkIds, user: by };
+    const saveBtn = document.getElementById('iog-save');
+    saveBtn.disabled = true; saveBtn.textContent = '저장 중...';
+    showLoader('☁ 저장 중... (수정 ' + toUpdate.length + ' · 추가 ' + toCreate.length + ' · 삭제 ' + removed.length + ')');
+    const t0 = Date.now();
+    let checkNote = '';
     try {
-      for (const p of toUpdate){ const r = await callScript(p); if (!r || r.result !== 'success') throw new Error((r && r.message) || '수정 실패'); }
-      if (toCreate.length){ const r = await callScript({ action: 'createBatch', items: toCreate }); if (!r || r.result !== 'success') throw new Error((r && r.message) || '추가 실패'); }
-      for (const id of removed){ const r = await callScript({ action: 'delete', id }); if (!r || r.result !== 'success') throw new Error((r && r.message) || '삭제 실패'); }
-      if (toMark.length){ const r = await callScript({ action: 'markSent', ids: toMark }); if (!r || r.result !== 'success') throw new Error((r && r.message) || '검증완료 처리 실패'); }
-      // 수정 이력 기록 (수량을 고치지 않아도 [저장]을 눌렀으면 기록)
-      let checkNote = '';
-      if (checkIds.length){
-        const at = iogNowStr(), by = currentUser ? (currentUser.center || '') : '';
-        iogSaveLocalChecks(checkIds, at, by);
-        try {
-          const r = await callScript({ action: 'markChecked', ids: checkIds, user: by });
-          if (!r || r.result !== 'success'){
-            if (r && /알 수 없는 요청|markChecked/.test(r.message || '')) checkNote = '\n\n※ 수정 이력은 이 PC에만 임시 저장되었습니다. 구글 시트에 남기려면 새 Code.gs 를 Apps Script에 붙여넣고 "새 버전"으로 배포해주세요.';
-            else checkNote = '\n\n※ 수정 이력을 시트에 기록하지 못해 이 PC에만 저장했습니다: ' + ((r && r.message) || '');
-          }
-        } catch(e){ checkNote = '\n\n※ 수정 이력을 시트에 기록하지 못해 이 PC에만 저장했습니다.'; }
+      // 한 번의 요청으로 수정·추가·삭제·검증완료·수정 이력을 모두 처리
+      let r = await callScript(Object.assign({ action: 'saveGroup' }, change));
+      if (r && r.result !== 'success' && /알 수 없는 요청/.test(r.message || '')){
+        // 구버전 Code.gs → 예전 방식이지만 요청을 동시에 보내 시간을 줄임
+        const tasks = [];
+        toUpdate.forEach(p=> tasks.push(()=> callScript(p)));
+        if (toCreate.length) tasks.push(()=> callScript({ action: 'createBatch', items: toCreate }));
+        removed.forEach(id=> tasks.push(()=> callScript({ action: 'delete', id })));
+        if (toMark.length) tasks.push(()=> callScript({ action: 'markSent', ids: toMark }));
+        const res = await runLimited(tasks, 4);
+        const bad = res.find(x=> !x || x.result !== 'success');
+        if (bad) throw new Error((bad && bad.message) || '저장 실패');
+        if (checkIds.length){
+          const rc = await callScript({ action: 'markChecked', ids: checkIds, user: by }).catch(()=> null);
+          if (!rc || rc.result !== 'success') checkNote = '\n※ 수정 이력은 이 PC에만 저장되었습니다. 새 Code.gs를 배포하면 시트에도 남습니다.';
+        }
+        checkNote += '\n※ 새 Code.gs를 배포하면 저장이 더 빨라집니다.';
+        r = { result: 'success', at: iogNowStr() };
+      } else if (!r || r.result !== 'success'){
+        throw new Error((r && r.message) || '저장 실패');
       }
+      iogSaveLocalChecks(checkIds, r.at || iogNowStr(), by);
+      applyLocalChanges(Object.assign({}, change, { at: r.at }));
       iogClose();
-      await fetchCloudData();
       renderIoDeliveryList();
       if (dashboardOpen) renderDashboard();
-      alert('저장되었습니다.' + (verify ? ' 대시보드 실적에 반영됩니다.' : ' (검증대기 기록은 대시보드 실적에 반영되지 않습니다)') + (toUpdate.length || toCreate.length || removed.length ? '' : '\n(수량 변경 없음 · 수정 이력만 기록)') + checkNote);
+      updateTable && updateTable();
+      const secs = ((Date.now() - t0) / 1000).toFixed(1);
+      showToast('✔ 저장되었습니다 (' + secs + '초)' + (verify ? ' · 대시보드 실적에 반영' : ' · 검증대기 기록은 실적 미반영') + (toUpdate.length || toCreate.length || removed.length ? '' : ' · 수량 변경 없음, 수정 이력만 기록') + checkNote, checkNote ? 'warn' : 'ok');
+      scheduleBackgroundRefresh(1500);   // 다른 PC에서 바뀐 내용까지 조용히 다시 맞춤
     } catch(err){
       alert('저장 실패: ' + (err && err.message ? err.message : err) + '\n일부만 저장되었을 수 있으니 목록을 새로고침해 확인해주세요.');
-    } finally { hideLoader(); }
+    } finally { hideLoader(); saveBtn.disabled = false; saveBtn.textContent = '저장'; }
   });
 
   async function verifySingleRecord(id){
