@@ -5078,6 +5078,37 @@ ${rowResultSchema()}`;
     (ch.creates || []).forEach(c=>{ if (!byId.has(String(c.id))){ const o = Object.assign({}, c); if ((ch.markChecked || []).includes(c.id)){ o.checkedAt = ch.at || iogNowStr(); o.checkedBy = ch.user || ''; } pboxDataList.push(o); } });
     if ((ch.deletes || []).length){ const del = new Set(ch.deletes.map(String)); pboxDataList = pboxDataList.filter(it=> !del.has(String(it.id))); }
   }
+  // ---- 시트에 남아 있는 다른 형식의 날짜를 한 번에 정리 (관리자) ----
+  let dateFixList = [], dateFixOffered = false;
+  function maybeOfferDateFix(){
+    if (!dateFixList.length || dateFixOffered || !hasFullAccess()) return;
+    dateFixOffered = true;
+    let bar = document.getElementById('date-fix-bar');
+    if (!bar){
+      bar = document.createElement('div'); bar.id = 'date-fix-bar';
+      bar.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:99998;max-width:min(440px,calc(100vw - 32px));background:#1e293b;color:#fff;border-radius:14px;padding:14px 16px;box-shadow:0 12px 32px rgba(0,0,0,.35);font-size:0.84rem;line-height:1.5;';
+      document.body.appendChild(bar);
+    }
+    const ex = dateFixList.slice(0, 3).map(x=> escapeHtml(String(x.from)) + ' → ' + x.date).join(', ');
+    bar.innerHTML = '<b>📅 날짜 형식이 다른 기록 ' + dateFixList.length + '건</b><br><span style="opacity:.8">예: ' + ex + '</span><br>화면에서는 이미 같은 달로 합쳐 보여줍니다. 구글 시트의 날짜도 같은 형식으로 정리할까요?' +
+      '<div style="display:flex;gap:8px;margin-top:10px;justify-content:flex-end;"><button type="button" id="date-fix-later" style="height:32px;padding:0 12px;border-radius:8px;border:1px solid rgba(255,255,255,.25);background:transparent;color:#fff;font-weight:700;cursor:pointer;">나중에</button><button type="button" id="date-fix-go" style="height:32px;padding:0 14px;border-radius:8px;border:0;background:#3b82f6;color:#fff;font-weight:800;cursor:pointer;">시트 날짜 정리</button></div>';
+    document.getElementById('date-fix-later').onclick = ()=> bar.remove();
+    document.getElementById('date-fix-go').onclick = async ()=>{
+      const btn = document.getElementById('date-fix-go'); btn.disabled = true; btn.textContent = '정리 중...';
+      try {
+        const updates = dateFixList.map(x=> ({ id: x.id, date: x.date }));
+        for (let i = 0; i < updates.length; i += 300){
+          const r = await callScript({ action: 'saveGroup', updates: updates.slice(i, i + 300), user: currentUser ? currentUser.center : '' });
+          if (!r || r.result !== 'success') throw new Error((r && r.message) || '저장 실패');
+        }
+        bar.remove(); showToast('✔ 시트 날짜 ' + updates.length + '건을 YYYY.MM.DD 형식으로 정리했습니다.', 'ok');
+        dateFixList = [];
+      } catch(e){
+        btn.disabled = false; btn.textContent = '시트 날짜 정리';
+        showToast('날짜 정리 실패: ' + (e.message || e) + (/알 수 없는 요청/.test(e.message || '') ? '\n새 Code.gs를 배포한 뒤 다시 시도해주세요.' : ''), 'error');
+      }
+    };
+  }
   let bgRefreshTimer = null;
   function scheduleBackgroundRefresh(ms){
     clearTimeout(bgRefreshTimer);
@@ -5151,7 +5182,7 @@ ${rowResultSchema()}`;
         items.push({
           id: genId(),
           center: center,
-          date: val('row-'+i+'-date') || '-',
+          date: normalizeDateStr(val('row-'+i+'-date')) || val('row-'+i+'-date') || '-',
           driver: val('row-'+i+'-driver') || '-',
           car: val('row-'+i+'-car') || '-',
           custCode: val('row-'+i+'-custcode') || '-',
@@ -5241,7 +5272,14 @@ ${rowResultSchema()}`;
       if (currentUser && !hasFullAccess()){
         list = list.filter(it => it.center === currentUser.center);
       }
+      // 날짜 형식 통일 (26.12.05 → 2026.12.05 등). 형식이 달랐던 기록은 시트 정리 대상으로 모아 둠
+      dateFixList = [];
+      list.forEach(it=>{
+        const n = normalizeDateStr(it.date);
+        if (n && n !== it.date){ dateFixList.push({ id: it.id, date: n, from: it.date }); it.date = n; }
+      });
       pboxDataList = list;
+      maybeOfferDateFix();
       fetchTransportRecords();
       updateTable();
       if (dashboardOpen) renderDashboard();
@@ -5330,22 +5368,45 @@ ${rowResultSchema()}`;
   // 단순 문자열 비교(예: 하이픈을 마침표로 바꾸는 것)만으로는 자릿수가 다른 값(9 vs 09)이 서로 다르게 취급되어
   // "오늘" 필터에서 실제로는 오늘 데이터인데도 빠지는 문제가 생깁니다. 아래 함수로 항상 "YYYY.MM.DD" 형태로
   // 통일해서 비교합니다.
+  // 날짜를 항상 "YYYY.MM.DD"로 맞춥니다.
+  //  · 2026.12.05 / 2026-12-05 / 26.12.05 / 26. 12. 5 / 12.05(올해) / 2026년 12월 5일 / ISO(2026-12-04T15:00:00Z) 모두 같은 날로 인식
+  //  · 26.12.05 처럼 연도가 두 자리면 해석 가능한 날짜(연.월.일 / 일.월.연 / 월.일.연) 중 오늘과 가장 가까운 날을 고릅니다.
+  //    (예전에는 26.12.05가 "26년 12월"로 따로 묶여 2026년 12월과 나뉘어 보였습니다)
   function normalizeDateStr(raw){
-    if (!raw) return '';
-    const parts = String(raw).trim().split(/[.\-\/년월일\s]+/).filter(Boolean);
+    if (raw === null || raw === undefined || raw === '') return '';
+    if (raw instanceof Date && !isNaN(raw)) return fmtYmd(raw);
+    const str = String(raw).trim();
+    if (/^\d{4}-\d{2}-\d{2}T/.test(str)){ const d = new Date(str); if (!isNaN(d)) return fmtYmd(d); }
+    if (/^\d{8}$/.test(str)) return mk(+str.slice(0,4), +str.slice(4,6), +str.slice(6,8));
+    const parts = str.split(/[.\-\/년월일\s]+/).filter(Boolean).map(x=> x.replace(/\D/g, '')).filter(Boolean);
     if (parts.length < 2) return '';
-    let y, m, d;
-    if (parts.length >= 3){
-      if (parts[0].length === 4){ y = parts[0]; m = parts[1]; d = parts[2]; }
-      else if (parts[2].length === 4){ y = parts[2]; m = parts[0]; d = parts[1]; }
-      else { y = new Date().getFullYear(); m = parts[0]; d = parts[1]; }
-    } else {
-      y = new Date().getFullYear(); m = parts[0]; d = parts[1];
+    const now = new Date(), cy = now.getFullYear();
+    if (parts.length === 2) return mk(cy, +parts[0], +parts[1]);
+    const [p0, p1, p2] = parts;
+    if (p0.length === 4) return mk(+p0, +p1, +p2);
+    if (p2.length === 4) return pickNearest([[+p2, +p1, +p0], [+p2, +p0, +p1]]) ;
+    const yy = v => 2000 + (+v);
+    return pickNearest([[yy(p0), +p1, +p2], [yy(p2), +p1, +p0], [yy(p2), +p0, +p1]]);
+
+    function mk(y, m, d){
+      if (!(y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31)) return '';
+      const dt = new Date(y, m - 1, d); if (dt.getMonth() !== m - 1) return '';
+      return y + '.' + String(m).padStart(2,'0') + '.' + String(d).padStart(2,'0');
     }
-    const mNum = parseInt(m, 10), dNum = parseInt(d, 10), yNum = parseInt(y, 10);
-    if (!mNum || !dNum || isNaN(yNum)) return '';
-    return yNum + '.' + String(mNum).padStart(2,'0') + '.' + String(dNum).padStart(2,'0');
+    function pickNearest(cands){
+      let best = '', bestGap = Infinity;
+      cands.forEach(([y, m, d])=>{
+        const v = mk(y, m, d); if (!v) return;
+        const gap = Math.abs(new Date(y, m - 1, d) - now);
+        if (gap < bestGap){ best = v; bestGap = gap; }
+      });
+      return best;
+    }
   }
+  function fmtYmd(d){ return d.getFullYear() + '.' + String(d.getMonth()+1).padStart(2,'0') + '.' + String(d.getDate()).padStart(2,'0'); }
+  // 월 묶음 키 "YYYY.MM" (모든 월 선택 목록·월별 집계가 이 함수 하나를 씁니다)
+  function monthKeyOf(raw){ const n = normalizeDateStr(raw); return n ? n.slice(0, 7) : ''; }
+
 
   function itemTotals(item){
     return {
@@ -7060,7 +7121,7 @@ ${rowResultSchema()}`;
 
   function populateDkMonthSelect(){
     const sel = document.getElementById('dk-month-select');
-    const months = Array.from(new Set(getCenterScopedList().map(it => (it.date||'').replace(/-/g,'.').slice(0,7)).filter(Boolean))).sort().reverse();
+    const months = Array.from(new Set(getCenterScopedList().map(it => monthKeyOf(it.date)).filter(Boolean))).sort().reverse();
     sel.innerHTML = months.map(m => '<option value="'+m+'">'+m.replace('.', '년 ')+'월</option>').join('');
     if (!months.length) sel.innerHTML = '<option value="">데이터 없음</option>';
   }
@@ -7106,7 +7167,7 @@ ${rowResultSchema()}`;
     populateDkMonthSelect();
     populateDkCenterSelect();
     const base = getCenterScopedList().filter(it => it.sent);
-    let scoped = dkPeriodMonth ? base.filter(it => (it.date||'').replace(/-/g,'.').slice(0,7) === dkPeriodMonth) : base;
+    let scoped = dkPeriodMonth ? base.filter(it => monthKeyOf(it.date) === dkPeriodMonth) : base;
     if (dkCenterFilter) scoped = scoped.filter(it => it.center === dkCenterFilter);
 
     const byDriver = {};
@@ -7327,7 +7388,7 @@ ${rowResultSchema()}`;
 
   function populateDaMonthSelect(){
     const sel = document.getElementById('da-month-select');
-    const months = Array.from(new Set(getCenterScopedList().map(it => (it.date||'').replace(/-/g,'.').slice(0,7)).filter(Boolean))).sort().reverse();
+    const months = Array.from(new Set(getCenterScopedList().map(it => monthKeyOf(it.date)).filter(Boolean))).sort().reverse();
     sel.innerHTML = months.map(m => '<option value="'+m+'">'+m.replace('.', '년 ')+'월</option>').join('');
     if (!months.length) sel.innerHTML = '<option value="">데이터 없음</option>';
   }
@@ -7382,7 +7443,7 @@ ${rowResultSchema()}`;
     populateDaMonthSelect();
     populateDaCenterSelect();
     let scoped = getCenterScopedList().filter(it => it.sent);
-    if (daPeriodMonth) scoped = scoped.filter(it => (it.date||'').replace(/-/g,'.').slice(0,7) === daPeriodMonth);
+    if (daPeriodMonth) scoped = scoped.filter(it => monthKeyOf(it.date) === daPeriodMonth);
     if (daCenterFilter) scoped = scoped.filter(it => it.center === daCenterFilter);
 
     const byCust = {};
@@ -7843,7 +7904,7 @@ ${rowResultSchema()}`;
   function populateMrMonthSelect(){
     const sel = document.getElementById('mr-month-select');
     const prevVal = sel.value;
-    const months = Array.from(new Set(getCenterScopedList().map(it => (it.date||'').replace(/-/g,'.').slice(0,7)).filter(Boolean))).sort().reverse();
+    const months = Array.from(new Set(getCenterScopedList().map(it => monthKeyOf(it.date)).filter(Boolean))).sort().reverse();
     sel.innerHTML = months.map(m => '<option value="'+m+'">'+m.replace('.', '-')+'</option>').join('');
     if (!months.length){ sel.innerHTML = '<option value="">데이터 없음</option>'; return; }
     if (months.includes(prevVal)) sel.value = prevVal;
@@ -7886,7 +7947,7 @@ ${rowResultSchema()}`;
     populateMrCenterSelect();
     const month = document.getElementById('mr-month-select').value;
     const mrCenter = (document.getElementById('mr-center-select')||{}).value || '';
-    const scoped = getCenterScopedList().filter(it => it.sent && (it.date||'').replace(/-/g,'.').slice(0,7) === month && (!mrCenter || it.center === mrCenter));
+    const scoped = getCenterScopedList().filter(it => it.sent && monthKeyOf(it.date) === month && (!mrCenter || it.center === mrCenter));
 
     document.getElementById('mr-report-title').textContent = '대상 P-BOX 재고관리 시스템 ' + (month ? month.replace('.', '-') : '-') + ' 월간 수불 리포트' + (mrCenter ? ' · ' + mrCenter : '');
     document.getElementById('mr-report-sub').textContent = '대상 범위: ' + (mrCenter || '전체 센터') + ' · 저장 데이터 기준 · 생성일 ' + todayStr();
@@ -7958,7 +8019,7 @@ ${rowResultSchema()}`;
     const monthSel = document.getElementById('dm-month-select');
     const prevMonth = monthSel.value;
     const allSent = getCenterScopedList().filter(it=>it.sent);
-    const months = Array.from(new Set(allSent.map(it => (it.date||'').replace(/-/g,'.').slice(0,7)).filter(Boolean))).sort().reverse();
+    const months = Array.from(new Set(allSent.map(it => monthKeyOf(it.date)).filter(Boolean))).sort().reverse();
     monthSel.innerHTML = months.map(m => {
       const [y,mm] = m.split('.');
       return '<option value="'+m+'">'+y+'년 '+parseInt(mm,10)+'월</option>';
@@ -7996,7 +8057,7 @@ ${rowResultSchema()}`;
   function computeCenterUnretBreakdown(){
     const month = document.getElementById('dm-month-select').value;
     const allSent = getCenterScopedList().filter(it => it.sent);
-    const allInMonth = allSent.filter(it => (it.date||'').replace(/-/g,'.').slice(0,7) === month);
+    const allInMonth = allSent.filter(it => monthKeyOf(it.date) === month);
     const byCenter = {};
     allInMonth.forEach(it=>{
       const center = it.center || '-';
@@ -8137,7 +8198,7 @@ ${rowResultSchema()}`;
       '<div style="flex:1; height:7px; background:rgba(255,255,255,0.08); border-radius:4px; overflow:hidden;"><div style="height:100%; width:' + Math.min(100, rate).toFixed(0) + '%; background:' + c + ';"></div></div>' +
       '<b style="color:' + c + '; min-width:52px; text-align:right;">' + rate.toFixed(1) + '%</b></div>';
   }
-  function rcMonthOf(dateStr){ return String(dateStr||'').replace(/-/g,'.').slice(0,7); }
+  function rcMonthOf(dateStr){ return monthKeyOf(dateStr); }
 
   async function renderRecoveryView(skipMasterWait){
     if (!skipMasterWait){ try { await loadMasterData(); } catch(e){} }
@@ -8567,10 +8628,10 @@ ${rowResultSchema()}`;
     const month = document.getElementById('dm-month-select').value;
     const scopeCenter = document.getElementById('dm-scope-select').value;
     const allSent = getCenterScopedList().filter(it=>it.sent);
-    const allInMonth = allSent.filter(it => (it.date||'').replace(/-/g,'.').slice(0,7) === month);
+    const allInMonth = allSent.filter(it => monthKeyOf(it.date) === month);
     const scoped = scopeCenter ? allInMonth.filter(it=>it.center===scopeCenter) : allInMonth;
     const allData = getCenterScopedList(); // 미전송 포함 전체 (검증대기 파악용)
-    const allDataInMonth = allData.filter(it => (it.date||'').replace(/-/g,'.').slice(0,7) === month && (scopeCenter ? it.center===scopeCenter : true));
+    const allDataInMonth = allData.filter(it => monthKeyOf(it.date) === month && (scopeCenter ? it.center===scopeCenter : true));
 
     const [y, mm] = (month||'-.-').split('.');
     document.getElementById('dm-subtitle').textContent = (month ? (y+'년 '+parseInt(mm||'0',10)+'월') : '-') + ' 운영 실적 · 전사 ' + (scopeCenter || '전체 센터') + ' 기준 · 기준일 ' + todayStr();
@@ -8591,13 +8652,13 @@ ${rowResultSchema()}`;
     const dailyAvgD = operatingDays>0 ? Math.round(totalD/operatingDays) : 0;
 
     // 직전 3개월 평균 (동일 범위 기준)
-    const monthsBefore = Array.from(new Set(allSent.filter(it=> (scopeCenter?it.center===scopeCenter:true)).map(it=>(it.date||'').replace(/-/g,'.').slice(0,7))))
+    const monthsBefore = Array.from(new Set(allSent.filter(it=> (scopeCenter?it.center===scopeCenter:true)).map(it=>monthKeyOf(it.date))))
       .filter(m => m && m < month).sort().reverse().slice(0,3);
     let prevAvgD = null;
     if (monthsBefore.length){
       const sums = monthsBefore.map(m=>{
         let d=0;
-        allSent.filter(it=>(it.date||'').replace(/-/g,'.').slice(0,7)===m && (scopeCenter?it.center===scopeCenter:true)).forEach(it=>{ d += itemTotals(it).d; });
+        allSent.filter(it=>monthKeyOf(it.date)===m && (scopeCenter?it.center===scopeCenter:true)).forEach(it=>{ d += itemTotals(it).d; });
         return d;
       });
       prevAvgD = sums.reduce((s,v)=>s+v,0) / sums.length;
