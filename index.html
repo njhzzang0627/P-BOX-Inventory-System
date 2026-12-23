@@ -5097,12 +5097,23 @@ ${rowResultSchema()}`;
       const btn = document.getElementById('date-fix-go'); btn.disabled = true; btn.textContent = '정리 중...';
       try {
         const updates = dateFixList.map(x=> ({ id: x.id, date: x.date }));
-        for (let i = 0; i < updates.length; i += 300){
-          const r = await callScript({ action: 'saveGroup', updates: updates.slice(i, i + 300), user: currentUser ? currentUser.center : '' });
-          if (!r || r.result !== 'success') throw new Error((r && r.message) || '저장 실패');
-        }
-        bar.remove(); showToast('✔ 시트 날짜 ' + updates.length + '건을 YYYY.MM.DD 형식으로 정리했습니다.', 'ok');
+        // 서버에서 시트 전체(PBOX_배송·PBOX_수송)를 한 번에 정리하고 월별 집계 탭도 다시 만들게 함
+        let r = await callScript({ action: 'fixAllDates', userId: currentUser.id, password: currentUser.password });
+        let msg;
+        if (r && r.result === 'success'){
+          const f = r.fixed || {};
+          msg = '✔ 시트 날짜 정리 완료 · 배송 ' + (f['PBOX_배송'] || 0) + '건 · 수송 ' + (f['PBOX_수송'] || 0) + '건\n월별 집계 탭도 올바른 월로 다시 채웁니다.';
+        } else if (r && /알 수 없는 요청/.test(r.message || '')){
+          for (let i = 0; i < updates.length; i += 300){
+            const r2 = await callScript({ action: 'saveGroup', updates: updates.slice(i, i + 300), user: currentUser ? currentUser.center : '' });
+            if (!r2 || r2.result !== 'success') throw new Error((r2 && r2.message) || '저장 실패');
+          }
+          msg = '✔ 시트 날짜 ' + updates.length + '건을 정리했습니다. (새 Code.gs를 배포하면 수송 기록·월별 집계 탭까지 함께 정리됩니다)';
+        } else throw new Error((r && r.message) || '정리 실패');
+        try { sessionStorage.removeItem('pbox_autodb_agg_sig2'); } catch(_){}
+        bar.remove(); showToast(msg, 'ok');
         dateFixList = [];
+        scheduleBackgroundRefresh(800);
       } catch(e){
         btn.disabled = false; btn.textContent = '시트 날짜 정리';
         showToast('날짜 정리 실패: ' + (e.message || e) + (/알 수 없는 요청/.test(e.message || '') ? '\n새 Code.gs를 배포한 뒤 다시 시도해주세요.' : ''), 'error');
@@ -5368,40 +5379,43 @@ ${rowResultSchema()}`;
   // 단순 문자열 비교(예: 하이픈을 마침표로 바꾸는 것)만으로는 자릿수가 다른 값(9 vs 09)이 서로 다르게 취급되어
   // "오늘" 필터에서 실제로는 오늘 데이터인데도 빠지는 문제가 생깁니다. 아래 함수로 항상 "YYYY.MM.DD" 형태로
   // 통일해서 비교합니다.
-  // 날짜를 항상 "YYYY.MM.DD"로 맞춥니다.
-  //  · 2026.12.05 / 2026-12-05 / 26.12.05 / 26. 12. 5 / 12.05(올해) / 2026년 12월 5일 / ISO(2026-12-04T15:00:00Z) 모두 같은 날로 인식
-  //  · 26.12.05 처럼 연도가 두 자리면 해석 가능한 날짜(연.월.일 / 일.월.연 / 월.일.연) 중 오늘과 가장 가까운 날을 고릅니다.
-  //    (예전에는 26.12.05가 "26년 12월"로 따로 묶여 2026년 12월과 나뉘어 보였습니다)
+  // 날짜를 항상 "YYYY.MM.DD"로 맞춥니다. (구글 시트 스크립트 Code.gs 의 normDate_ 와 같은 규칙)
+  //  · 2026.12.05 / 2026-12-05 / 26.12.05 / 26. 12. 5 / 12.05 / 2026년 12월 5일 / ISO 시각 모두 같은 날로 인식
+  //  · 여러 해석이 가능하면 "최근 400일 ~ 앞으로 45일" 안에 드는 해석 중 오늘과 가장 가까운 날을 고릅니다.
+  //  · 어떤 해석도 그 범위에 안 들면(예: 06.12.05, 2006.12.05 — 26을 06으로 잘못 적거나 읽은 경우)
+  //    월·일은 그대로 두고 연도만 올해(또는 작년)로 바로잡습니다. → 2026.12.05
   function normalizeDateStr(raw){
     if (raw === null || raw === undefined || raw === '') return '';
     if (raw instanceof Date && !isNaN(raw)) return fmtYmd(raw);
     const str = String(raw).trim();
     if (/^\d{4}-\d{2}-\d{2}T/.test(str)){ const d = new Date(str); if (!isNaN(d)) return fmtYmd(d); }
-    if (/^\d{8}$/.test(str)) return mk(+str.slice(0,4), +str.slice(4,6), +str.slice(6,8));
-    const parts = str.split(/[.\-\/년월일\s]+/).filter(Boolean).map(x=> x.replace(/\D/g, '')).filter(Boolean);
+    let parts;
+    if (/^\d{8}$/.test(str)) parts = [str.slice(0,4), str.slice(4,6), str.slice(6,8)];
+    else parts = str.split(/[.\-\/년월일\s]+/).filter(Boolean).map(x=> x.replace(/\D/g, '')).filter(Boolean);
     if (parts.length < 2) return '';
-    const now = new Date(), cy = now.getFullYear();
-    if (parts.length === 2) return mk(cy, +parts[0], +parts[1]);
-    const [p0, p1, p2] = parts;
-    if (p0.length === 4) return mk(+p0, +p1, +p2);
-    if (p2.length === 4) return pickNearest([[+p2, +p1, +p0], [+p2, +p0, +p1]]) ;
-    const yy = v => 2000 + (+v);
-    return pickNearest([[yy(p0), +p1, +p2], [yy(p2), +p1, +p0], [yy(p2), +p0, +p1]]);
-
-    function mk(y, m, d){
-      if (!(y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31)) return '';
-      const dt = new Date(y, m - 1, d); if (dt.getMonth() !== m - 1) return '';
-      return y + '.' + String(m).padStart(2,'0') + '.' + String(d).padStart(2,'0');
+    const now = new Date(); now.setHours(0,0,0,0);
+    const cy = now.getFullYear(), DAY = 86400000;
+    const lo = now - 400 * DAY, hi = +now + 45 * DAY;
+    const valid = (y, m, d)=>{ if (!(y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31)) return null; const dt = new Date(y, m - 1, d); return dt.getMonth() === m - 1 ? dt : null; };
+    const fmt = dt => fmtYmd(dt);
+    const yy = v => v.length <= 2 ? 2000 + (+v) : +v;
+    let cands, md;   // md: 연도를 바로잡을 때 쓸 [월, 일]
+    if (parts.length === 2){ cands = [[cy, +parts[0], +parts[1]], [cy, +parts[1], +parts[0]], [cy - 1, +parts[0], +parts[1]], [cy - 1, +parts[1], +parts[0]]]; md = [+parts[0], +parts[1]]; }
+    else {
+      const [p0, p1, p2] = parts;
+      if (p0.length === 4){ cands = [[+p0, +p1, +p2]]; md = [+p1, +p2]; }
+      else if (p2.length === 4){ cands = [[+p2, +p1, +p0], [+p2, +p0, +p1]]; md = [+p1, +p0]; }
+      else { cands = [[yy(p0), +p1, +p2], [yy(p2), +p1, +p0], [yy(p2), +p0, +p1]]; md = [+p1, +p2]; }
     }
-    function pickNearest(cands){
-      let best = '', bestGap = Infinity;
-      cands.forEach(([y, m, d])=>{
-        const v = mk(y, m, d); if (!v) return;
-        const gap = Math.abs(new Date(y, m - 1, d) - now);
-        if (gap < bestGap){ best = v; bestGap = gap; }
-      });
-      return best;
-    }
+    let best = null, gap = Infinity;
+    cands.forEach(([y, m, d])=>{ const dt = valid(y, m, d); if (!dt || dt < lo || dt > hi) return; const g = Math.abs(dt - now); if (g < gap){ gap = g; best = dt; } });
+    if (best) return fmt(best);
+    // 범위 밖 → 연도만 바로잡기 (월·일 유지)
+    let fix = null; gap = Infinity;
+    [cy - 1, cy, cy + 1].forEach(y=>{ const dt = valid(y, md[0], md[1]); if (!dt || dt > hi) return; const g = Math.abs(dt - now); if (g < gap){ gap = g; fix = dt; } });
+    if (fix) return fmt(fix);
+    const any = cands.map(c=> valid(...c)).find(Boolean);
+    return any ? fmt(any) : '';
   }
   function fmtYmd(d){ return d.getFullYear() + '.' + String(d.getMonth()+1).padStart(2,'0') + '.' + String(d.getDate()).padStart(2,'0'); }
   // 월 묶음 키 "YYYY.MM" (모든 월 선택 목록·월별 집계가 이 함수 하나를 씁니다)
@@ -9789,10 +9803,10 @@ ${rowResultSchema()}`;
     // 내용이 바뀌었을 때만 저장 (갱신일시 제외 비교)
     const sig = JSON.stringify([monthRows, custRows].map(rs=> rs.map(r=>{ const o = Object.assign({}, r); delete o['갱신일시']; return o; })));
     let h = 0; for (let i = 0; i < sig.length; i++){ h = (h*31 + sig.charCodeAt(i)) | 0; }
-    if (sessionStorage.getItem('pbox_autodb_agg_sig') === String(h)) return;
+    if (sessionStorage.getItem('pbox_autodb_agg_sig2') === String(h)) return;
     const r1 = await autoDbUpsert('monthly', monthRows);
     const r2 = await autoDbUpsert('customer', custRows);
-    if (r1 && r2) sessionStorage.setItem('pbox_autodb_agg_sig', String(h));
+    if (r1 && r2) sessionStorage.setItem('pbox_autodb_agg_sig2', String(h));
   }
 
   async function autoDbInit(){
